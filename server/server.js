@@ -1,36 +1,63 @@
 const express = require("express");
 const cors = require("cors");
-require("dotenv").config();
-const pool = require("./db");
+const { MAX_CENTS, positiveInt, priceCents, availability, parseDish, parseOrder } = require("./validation");
 
 const app = express();
-const PORT = process.env.PORT || 4000;
+
+function reportError(operation, err) {
+    // AggregateError may have a blank message. Never log SQL, payloads or passwords.
+    const codes = [err.code, ...(err.errors ?? []).map((cause) => cause.code)].filter(Boolean);
+    console.error(operation, ...new Set(codes.length ? codes : [err.name]));
+}
 
 app.use(cors());
 app.use(express.json());
+app.use("/api", (req, res, next) => {
+    if (["POST", "PUT"].includes(req.method) &&
+        (!req.body || typeof req.body !== "object" || Array.isArray(req.body))) {
+        return res.status(400).json({ error: "Expected a JSON object" });
+    }
+    next();
+});
+
+// Tests inject a pool through app.locals. No database is opened on import.
+app.get("/api/health", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    let connection;
+    try {
+        connection = await app.locals.pool.getConnection();
+        await connection.ping();
+        res.json({ status: "ready" });
+    } catch (err) {
+        reportError("GET /api/health", err);
+        res.status(503).json({ status: "unavailable", error: "Database unavailable" });
+    } finally {
+        connection?.release();
+    }
+});
 
 // GET /api/menu - all dishes from MySQL
 app.get("/api/menu", async (req, res) => {
     try {
-        const [rows] = await pool.query(
+        const [rows] = await app.locals.pool.query(
             "SELECT id, name, category, price, description, is_available FROM dishes ORDER BY id ASC"
         );
         res.json(rows);
     } catch (err) {
-        console.error("GET /api/menu error:", err.message);
+        reportError("GET /api/menu", err);
         res.status(500).json({ error: "Failed to load menu from database" });
     }
 });
 
 // GET /api/menu/:id - single dish or 404
 app.get("/api/menu/:id", async (req, res) => {
-    const dishId = Number(req.params.id);
-    if (!Number.isInteger(dishId) || dishId <= 0) {
+    const dishId = positiveInt(req.params.id);
+    if (!dishId) {
         return res.status(404).json({ error: "Dish not found" });
     }
 
     try {
-        const [rows] = await pool.query(
+        const [rows] = await app.locals.pool.query(
             "SELECT id, name, category, price, description, is_available FROM dishes WHERE id = ?",
             [dishId]
         );
@@ -39,40 +66,25 @@ app.get("/api/menu/:id", async (req, res) => {
         }
         res.json(rows[0]);
     } catch (err) {
-        console.error("GET /api/menu/:id error:", err.message);
+        reportError("GET /api/menu/:id", err);
         res.status(500).json({ error: "Failed to fetch dish from database" });
     }
 });
 
 // POST /api/orders - save order + items in a transaction and return orderId
 app.post("/api/orders", async (req, res) => {
-    const { customer_name, items } = req.body || {};
-
-    if (!customer_name || typeof customer_name !== "string" || !customer_name.trim()) {
-        return res.status(400).json({ error: "Customer name is required" });
-    }
-
-    if (!Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({ error: "Order must contain at least one item" });
-    }
+    const order = parseOrder(req.body);
+    if (order.error) return res.status(400).json({ error: order.error });
 
     let connection;
     try {
-        connection = await pool.getConnection();
+        connection = await app.locals.pool.getConnection();
         await connection.beginTransaction();
 
-        let calculatedTotal = 0;
+        let totalCents = 0;
         const normalizedItems = [];
 
-        for (const item of items) {
-            const dishId = Number(item.dish_id ?? item.id);
-            const qty = Number(item.quantity ?? 1);
-
-            if (!Number.isInteger(dishId) || dishId <= 0 || !Number.isInteger(qty) || qty <= 0) {
-                await connection.rollback();
-                return res.status(400).json({ error: "Invalid item data in order" });
-            }
-
+        for (const { dishId, qty } of order.items) {
             const [dishRows] = await connection.query(
                 "SELECT id, name, price, is_available FROM dishes WHERE id = ?",
                 [dishId]
@@ -84,25 +96,34 @@ app.post("/api/orders", async (req, res) => {
             }
 
             const dish = dishRows[0];
-            if (!dish.is_available) {
+            if (availability(dish.is_available) !== 1) {
                 await connection.rollback();
                 return res.status(400).json({ error: `${dish.name} is currently sold out` });
             }
 
-            const lineTotal = Number(dish.price) * qty;
-            calculatedTotal += lineTotal;
+            const cents = priceCents(dish.price);
+            if (cents === null) {
+                await connection.rollback();
+                return res.status(409).json({ error: "Dish price unavailable" });
+            }
+            if (qty > Math.floor((MAX_CENTS - totalCents) / cents)) {
+                await connection.rollback();
+                return res.status(400).json({ error: "Order total exceeds the supported amount" });
+            }
+            totalCents += cents * qty;
 
             normalizedItems.push({
                 dish_id: dish.id,
                 dish_name_snapshot: dish.name,
-                unit_price: Number(dish.price),
+                unit_price: cents / 100,
                 quantity: qty,
             });
         }
 
+        const calculatedTotal = totalCents / 100;
         const [orderResult] = await connection.query(
             "INSERT INTO orders (customer_name, total_amount, status) VALUES (?, ?, 'pending')",
-            [customer_name.trim(), calculatedTotal]
+            [order.name, calculatedTotal]
         );
 
         const orderId = orderResult.insertId;
@@ -127,7 +148,7 @@ app.post("/api/orders", async (req, res) => {
                 await connection.rollback();
             } catch (_) { }
         }
-        console.error("POST /api/orders error:", err.message);
+        reportError("POST /api/orders", err);
         res.status(500).json({ error: "Failed to place order" });
     } finally {
         if (connection) {
@@ -139,33 +160,20 @@ app.post("/api/orders", async (req, res) => {
 // POST /api/menu — Create a new dish in MySQL
 app.post("/api/menu", async (req, res) => {
     try {
-        const { name, category, price, description = "", is_available = true } = req.body;
+        const dish = parseDish(req.body);
+        if (dish.error) return res.status(400).json({ error: dish.error });
 
-        if (!name || typeof name !== "string" || !name.trim()) {
-            return res.status(400).json({ error: "Dish name is required" });
-        }
-        if (!category || typeof category !== "string" || !category.trim()) {
-            return res.status(400).json({ error: "Category is required" });
-        }
-
-        const numericPrice = Number(price);
-        if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
-            return res.status(400).json({ error: "Valid positive price is required" });
-        }
-
-        const availableFlag = Boolean(is_available) ? 1 : 0;
-
-        const [result] = await pool.query(
+        const [result] = await app.locals.pool.query(
             `INSERT INTO dishes (name, category, price, description, is_available)
        VALUES (?, ?, ?, ?, ?)`,
-            [name.trim(), category.trim(), numericPrice, String(description ?? "").trim(), availableFlag]
+            dish.values
         );
 
-        const [rows] = await pool.query("SELECT * FROM dishes WHERE id = ?", [result.insertId]);
+        const [rows] = await app.locals.pool.query("SELECT * FROM dishes WHERE id = ?", [result.insertId]);
 
         return res.status(201).json(rows[0]);
     } catch (err) {
-        console.error("POST /api/menu error:", err.message);
+        reportError("POST /api/menu", err);
         return res.status(500).json({ error: "Failed to create dish in database" });
     }
 });
@@ -173,57 +181,30 @@ app.post("/api/menu", async (req, res) => {
 // PUT /api/menu/:id — Update dish details or availability (e.g., sold out)
 app.put("/api/menu/:id", async (req, res) => {
     try {
-        const dishId = Number(req.params.id);
-        if (!Number.isInteger(dishId) || dishId <= 0) {
+        const dishId = positiveInt(req.params.id);
+        if (!dishId) {
             return res.status(400).json({ error: "Invalid dish ID" });
         }
 
-        const [existingRows] = await pool.query("SELECT * FROM dishes WHERE id = ?", [dishId]);
+        const [existingRows] = await app.locals.pool.query("SELECT * FROM dishes WHERE id = ?", [dishId]);
         if (existingRows.length === 0) {
             return res.status(404).json({ error: "Dish not found" });
         }
 
-        const current = existingRows[0];
-        const {
-            name = current.name,
-            category = current.category,
-            price = current.price,
-            description = current.description,
-            is_available = current.is_available,
-        } = req.body;
+        const dish = parseDish(req.body, existingRows[0]);
+        if (dish.error) return res.status(400).json({ error: dish.error });
 
-        if (!String(name).trim()) {
-            return res.status(400).json({ error: "Dish name cannot be empty" });
-        }
-        if (!String(category).trim()) {
-            return res.status(400).json({ error: "Category cannot be empty" });
-        }
-
-        const numericPrice = Number(price);
-        if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
-            return res.status(400).json({ error: "Valid positive price is required" });
-        }
-
-        const availableFlag =
-            typeof is_available === "boolean"
-                ? is_available
-                    ? 1
-                    : 0
-                : Number(is_available) === 1 || is_available === "true"
-                    ? 1
-                    : 0;
-
-        await pool.query(
+        await app.locals.pool.query(
             `UPDATE dishes
        SET name = ?, category = ?, price = ?, description = ?, is_available = ?
        WHERE id = ?`,
-            [String(name).trim(), String(category).trim(), numericPrice, String(description ?? "").trim(), availableFlag, dishId]
+            [...dish.values, dishId]
         );
 
-        const [updatedRows] = await pool.query("SELECT * FROM dishes WHERE id = ?", [dishId]);
+        const [updatedRows] = await app.locals.pool.query("SELECT * FROM dishes WHERE id = ?", [dishId]);
         return res.status(200).json(updatedRows[0]);
     } catch (err) {
-        console.error("PUT /api/menu/:id error:", err.message);
+        reportError("PUT /api/menu/:id", err);
         return res.status(500).json({ error: "Failed to update dish in database" });
     }
 });
@@ -231,19 +212,19 @@ app.put("/api/menu/:id", async (req, res) => {
 // DELETE /api/menu/:id — Remove a dish from MySQL
 app.delete("/api/menu/:id", async (req, res) => {
     try {
-        const dishId = Number(req.params.id);
-        if (!Number.isInteger(dishId) || dishId <= 0) {
+        const dishId = positiveInt(req.params.id);
+        if (!dishId) {
             return res.status(400).json({ error: "Invalid dish ID" });
         }
 
-        const [result] = await pool.query("DELETE FROM dishes WHERE id = ?", [dishId]);
+        const [result] = await app.locals.pool.query("DELETE FROM dishes WHERE id = ?", [dishId]);
         if (result.affectedRows === 0) {
             return res.status(404).json({ error: "Dish not found" });
         }
 
         return res.status(200).json({ message: "Dish deleted", id: dishId });
     } catch (err) {
-        console.error("DELETE /api/menu/:id error:", err.message);
+        reportError("DELETE /api/menu/:id", err);
         if (err.code === "ER_ROW_IS_REFERENCED_2") {
             return res.status(409).json({
                 error: "Cannot delete dish because it appears in existing orders. Mark it unavailable instead.",
@@ -256,7 +237,7 @@ app.delete("/api/menu/:id", async (req, res) => {
 // GET /api/orders — Fetch all orders newest first with nested order items
 app.get("/api/orders", async (req, res) => {
     try {
-        const [orders] = await pool.query(
+        const [orders] = await app.locals.pool.query(
             `SELECT id, customer_name, total_amount, status, created_at
        FROM orders
        ORDER BY id DESC`
@@ -267,7 +248,7 @@ app.get("/api/orders", async (req, res) => {
         }
 
         const orderIds = orders.map((o) => o.id);
-        const [items] = await pool.query(
+        const [items] = await app.locals.pool.query(
             `SELECT id, order_id, dish_id, dish_name_snapshot, unit_price, quantity
        FROM order_items
        WHERE order_id IN (?)
@@ -290,7 +271,7 @@ app.get("/api/orders", async (req, res) => {
 
         return res.status(200).json(formattedOrders);
     } catch (err) {
-        console.error("GET /api/orders error:", err.message);
+        reportError("GET /api/orders", err);
         return res.status(500).json({ error: "Failed to load orders from database" });
     }
 });
@@ -298,13 +279,13 @@ app.get("/api/orders", async (req, res) => {
 // PUT /api/orders/:id/status — Toggle or set order status ('pending' | 'delivered')
 app.put("/api/orders/:id/status", async (req, res) => {
     try {
-        const orderId = Number(req.params.id);
-        if (!Number.isInteger(orderId) || orderId <= 0) {
+        const orderId = positiveInt(req.params.id);
+        if (!orderId) {
             return res.status(400).json({ error: "Invalid order ID" });
         }
 
         const allowedStatuses = ["pending", "delivered"];
-        const nextStatus = String(req.body.status || "").toLowerCase().trim();
+        const nextStatus = typeof req.body.status === "string" ? req.body.status.toLowerCase().trim() : "";
 
         if (!allowedStatuses.includes(nextStatus)) {
             return res.status(400).json({
@@ -312,7 +293,7 @@ app.put("/api/orders/:id/status", async (req, res) => {
             });
         }
 
-        const [result] = await pool.query(
+        const [result] = await app.locals.pool.query(
             "UPDATE orders SET status = ? WHERE id = ?",
             [nextStatus, orderId]
         );
@@ -321,18 +302,41 @@ app.put("/api/orders/:id/status", async (req, res) => {
             return res.status(404).json({ error: "Order not found" });
         }
 
-        const [updatedRows] = await pool.query(
+        const [updatedRows] = await app.locals.pool.query(
             "SELECT id, customer_name, total_amount, status, created_at FROM orders WHERE id = ?",
             [orderId]
         );
 
         return res.status(200).json(updatedRows[0]);
     } catch (err) {
-        console.error("PUT /api/orders/:id/status error:", err.message);
+        reportError("PUT /api/orders/:id/status", err);
         return res.status(500).json({ error: "Failed to update order status" });
     }
 });
 
-app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+app.use("/api", (req, res) => {
+    res.status(404).json({ error: "API route not found" });
 });
+
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err.status >= 400 && err.status < 500) {
+        const message = err.type === "entity.parse.failed" ? "Malformed JSON" : "Invalid request";
+        return res.status(err.status).json({ error: message });
+    }
+    reportError("API error", err);
+    res.status(500).json({ error: "Unexpected server error" });
+});
+
+if (require.main === module) {
+    require("dotenv").config({ path: require("node:path").join(__dirname, ".env"), quiet: true });
+    const port = positiveInt(process.env.PORT || 4000);
+    const dbPort = positiveInt(process.env.DB_PORT || 3306);
+    if (!port || port > 65535 || !dbPort || dbPort > 65535) {
+        throw new Error("PORT and DB_PORT must be between 1 and 65535");
+    }
+    app.locals.pool = require("./db");
+    app.listen(port, () => console.log("Server running on http://localhost:" + port));
+}
+
+module.exports = app;
